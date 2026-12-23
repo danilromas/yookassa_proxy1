@@ -30,7 +30,10 @@ export function bodyToRow(body) {
     image: String(body?.image ?? ""),
     full_description: body?.fullDescription != null ? String(body.fullDescription) : null,
     in_stock: Boolean(body?.inStock),
-    category: body?.category != null ? String(body.category) : null,
+    category:
+      body?.category != null && String(body.category).trim() !== "" && body.category !== "all"
+        ? String(body.category).trim()
+        : null,
     is_glass: body?.isGlass != null ? Boolean(body.isGlass) : null,
     is_unbreakable: body?.isUnbreakable != null ? Boolean(body.isUnbreakable) : null,
   };

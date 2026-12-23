@@ -2,10 +2,15 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import fetch from "node-fetch";
-import nodemailer from "nodemailer";
 import multer from "multer";
 import { createClient } from "@supabase/supabase-js";
 import { sql, rowToProduct, bodyToRow } from "./products-db.js";
+import { withSchema } from "./lib/schema.js";
+import { requireAdmin } from "./lib/auth.js";
+import { mailer, MAIL_FROM, sendEmail } from "./lib/mailer.js";
+import { registerOrderRoutes } from "./lib/orders.js";
+import { registerAccountRoutes } from "./lib/accounts.js";
+import { registerCategoryRoutes } from "./lib/categories.js";
 
 const app = express();
 const PORT = process.env.PORT || 8787;
@@ -13,24 +18,17 @@ const PORT = process.env.PORT || 8787;
 const {
   YOOKASSA_SHOP_ID,
   YOOKASSA_SECRET_KEY,
-  PUBLIC_RETURN_URL = "http://localhost:8080/#/payment-result",
-  PUBLIC_SITE_URL = "http://localhost:5173",
+  PUBLIC_SITE_URL = "https://antikdetstvo.ru",
   PUBLIC_API_URL,
   ALLOWED_ORIGINS = "*",
   TELEGRAM_BOT_TOKEN,
   TELEGRAM_CHAT_ID,
   SUBSCRIBE_CONFIRM_URL,
   SUBSCRIBE_CONFIRM_SECRET,
-  SMTP_HOST,
-  SMTP_PORT = "587",
-  SMTP_USER,
-  SMTP_PASS,
-  SMTP_FROM,
+  ORDER_NOTIFY_EMAIL,
   SUPABASE_URL,
   SUPABASE_SERVICE_ROLE_KEY,
-  UPLOAD_SECRET,
   PRODUCT_IMAGES_BUCKET = "product-images",
-  ADMIN_API_SECRET,
 } = process.env;
 
 const DEFAULT_ORIGINS =
@@ -39,18 +37,6 @@ const ALLOWED_ORIGIN_LIST = (ALLOWED_ORIGINS === "*" ? "*" : ALLOWED_ORIGINS || 
   .split(",")
   .map((v) => v.trim())
   .filter(Boolean);
-
-function requireAdmin(req, res, next) {
-  if (!ADMIN_API_SECRET) {
-    console.warn("ADMIN_API_SECRET is not set — protected route blocked");
-    return res.status(503).json({ error: "Admin API not configured" });
-  }
-  const header = req.headers["x-admin-secret"];
-  if (header !== ADMIN_API_SECRET) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-  next();
-}
 
 function clientIp(req) {
   const forwarded = req.headers["x-forwarded-for"];
@@ -123,30 +109,9 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.use(express.json({ limit: "10mb" }));
 
-const requiredFields = ["fullName", "phone", "totalPrice", "items"];
-
-const expectedWebhookAuth = `Basic ${Buffer.from(`${YOOKASSA_SHOP_ID}:${YOOKASSA_SECRET_KEY}`).toString("base64")}`;
-
-function createMailer() {
-  if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS || !SMTP_FROM) {
-    return null;
-  }
-
-  const port = Number(SMTP_PORT) || 587;
-  const secure = port === 465;
-
-  return nodemailer.createTransport({
-    host: SMTP_HOST,
-    port,
-    secure,
-    auth: {
-      user: SMTP_USER,
-      pass: SMTP_PASS,
-    },
-  });
-}
-
-const mailer = createMailer();
+registerAccountRoutes(app);
+registerOrderRoutes(app);
+registerCategoryRoutes(app);
 
 function normalizeEmail(value) {
   return String(value ?? "").trim().toLowerCase();
@@ -158,7 +123,7 @@ function isValidEmail(email) {
 }
 
 function productUrl(productId) {
-  return `https://antikdetstvo.ru/#/product/${productId}`;
+  return `${String(PUBLIC_SITE_URL).replace(/\/$/, "")}/#/product/${productId}`;
 }
 
 function unsubscribeUrl(token) {
@@ -210,7 +175,7 @@ async function notifyWatchersInStock(product) {
       } else if (mailer) {
         // 2) Fallback: если нет PHP-скрипта, но есть SMTP, используем nodemailer.
         await mailer.sendMail({
-          from: SMTP_FROM,
+          from: MAIL_FROM,
           to,
           subject: `Товар снова в наличии: ${product.title}`,
           text: [
@@ -254,133 +219,6 @@ async function notifyWatchersInStock(product) {
   return { ok: true, sent };
 }
 
-function formatTelegramMessage(payment) {
-  const metadataRaw = payment?.metadata?.items ? payment.metadata.items : "[]";
-  let items = [];
-  try {
-    items = typeof metadataRaw === "string" ? JSON.parse(metadataRaw) : metadataRaw;
-  } catch (_err) {
-    items = [];
-  }
-
-  const total = payment?.amount?.value ?? "—";
-  const meta = payment?.metadata ?? {};
-
-  const lines = [
-    `✅ Оплачен заказ`,
-    ``,
-    `Имя: ${meta.fullName ?? "—"}`,
-    `Телефон: ${meta.phone ?? "—"}`,
-    `Доставка: ${meta.deliveryMethod ?? "—"}`,
-    `Адрес: ${meta.address ?? "—"}`,
-    ``,
-    `Сумма: ${total} ₽`,
-    `ID платежа: ${payment?.id ?? "—"}`,
-    ``,
-    `Товары:`,
-    ...items.map((item) => {
-      const material =
-        item.material === "glass"
-          ? "стеклянная"
-          : item.material === "unbreakable"
-          ? "небьющаяся"
-          : null;
-      const materialPart = material ? ` (${material})` : "";
-      return `• ${item.title ?? item.id}${materialPart} — ${item.quantity} шт. × ${item.price} ₽`;
-    }),
-  ];
-
-  return lines.join("\n");
-}
-
-function formatOrderDraftMessage(body, items) {
-  const lines = [
-    `📝 Новая заявка на оплату`,
-    ``,
-    `Имя: ${body.fullName}`,
-    `Телефон: ${body.phone}`,
-    `Доставка: ${body.deliveryMethod}`,
-    `Адрес: ${body.address}`,
-    ``,
-    `Сумма: ${body.totalPrice} ₽`,
-    ``,
-    `Товары:`,
-    ...items.map((item) => {
-      const material =
-        item.material === "glass"
-          ? "стеклянная"
-          : item.material === "unbreakable"
-          ? "небьющаяся"
-          : null;
-      const materialPart = material ? ` (${material})` : "";
-      return `• ${item.title}${materialPart} — ${item.quantity} шт. × ${item.price} ₽`;
-    }),
-  ];
-
-  return lines.join("\n");
-}
-
-async function sendTelegramNotification(payment) {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-    return;
-  }
-
-  const text = formatTelegramMessage(payment);
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        chat_id: TELEGRAM_CHAT_ID,
-        text,
-      }),
-    });
-
-    if (!response.ok) {
-      const data = await response.json();
-      console.error("Telegram sendMessage error", response.status, data);
-    }
-  } catch (error) {
-    console.error("Telegram notification error", error);
-  }
-}
-
-async function sendTelegramDraft(body, items) {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-    console.warn("⚠️ Telegram not configured in proxy - missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID");
-    console.log("TELEGRAM_BOT_TOKEN:", TELEGRAM_BOT_TOKEN ? "✅ set" : "❌ missing");
-    console.log("TELEGRAM_CHAT_ID:", TELEGRAM_CHAT_ID ? "✅ set" : "❌ missing");
-    return;
-  }
-
-  const text = formatOrderDraftMessage(body, items);
-  console.log("📤 Sending Telegram draft message, text length:", text.length);
-  
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        chat_id: TELEGRAM_CHAT_ID,
-        text,
-      }),
-    });
-
-    if (!response.ok) {
-      const data = await response.json();
-      console.error("❌ Telegram draft send error", response.status, data);
-    } else {
-      console.log("✅ Telegram draft sent successfully");
-    }
-  } catch (error) {
-    console.error("❌ Telegram draft error", error);
-  }
-}
-
 async function sendTelegramToChat(chatId, text) {
   if (!TELEGRAM_BOT_TOKEN || !chatId) return;
   try {
@@ -402,171 +240,6 @@ async function sendTelegramToChat(chatId, text) {
     console.error("Telegram sendMessage (chat) exception", error);
   }
 }
-
-async function resolveOrderItemsFromDb(cartItems) {
-  if (!sql) {
-    throw new Error("Database not configured");
-  }
-
-  const normalizedItems = [];
-  let serverTotal = 0;
-
-  for (let index = 0; index < cartItems.length; index += 1) {
-    const item = cartItems[index];
-    const product = item.product ?? {};
-    const productId = String(product.id ?? "").trim();
-    if (!productId) {
-      throw new Error(`Missing product id for item ${index + 1}`);
-    }
-
-    const quantity = Math.max(1, Math.min(99, Number(item.quantity) || 1));
-    const rows = await sql`
-      SELECT id, title, price, in_stock
-      FROM products
-      WHERE id = ${productId}
-    `;
-    const row = rows[0];
-    if (!row) {
-      throw new Error(`Product not found: ${productId}`);
-    }
-
-    const unitPrice = Number(row.price);
-    if (Number.isNaN(unitPrice) || unitPrice <= 0) {
-      throw new Error(`Invalid price for product: ${productId}`);
-    }
-
-    const materialRaw = item.materialChoice ?? null;
-    const material =
-      materialRaw === "glass"
-        ? "glass"
-        : materialRaw === "unbreakable"
-        ? "unbreakable"
-        : null;
-
-    serverTotal += unitPrice * quantity;
-    normalizedItems.push({
-      id: row.id,
-      title: row.title,
-      quantity,
-      price: unitPrice,
-      material,
-    });
-  }
-
-  return { normalizedItems, serverTotal };
-}
-
-app.post("/create-payment", async (req, res) => {
-  try {
-    if (!YOOKASSA_SHOP_ID || !YOOKASSA_SECRET_KEY) {
-      return res.status(500).json({ error: "Server is not configured for YooKassa" });
-    }
-
-    const body = req.body ?? {};
-
-    for (const field of requiredFields) {
-      if (!body[field]) {
-        return res.status(400).json({ error: `Missing field: ${field}` });
-      }
-    }
-
-    if (!Array.isArray(body.items) || body.items.length === 0) {
-      return res.status(400).json({ error: "Order must contain items" });
-    }
-
-    const clientTotal = Number(body.totalPrice);
-    if (Number.isNaN(clientTotal) || clientTotal <= 0) {
-      return res.status(400).json({ error: "Invalid totalPrice" });
-    }
-
-    let normalizedItems;
-    let totalPrice;
-    try {
-      const resolved = await resolveOrderItemsFromDb(body.items);
-      normalizedItems = resolved.normalizedItems;
-      totalPrice = resolved.serverTotal;
-    } catch (resolveErr) {
-      console.error("Order resolve error:", resolveErr);
-      return res.status(400).json({
-        error: resolveErr.message || "Could not validate order items",
-      });
-    }
-
-    if (Math.abs(totalPrice - clientTotal) > 0.02) {
-      console.warn("Price mismatch", { clientTotal, serverTotal: totalPrice });
-      return res.status(400).json({ error: "Order total does not match catalog prices" });
-    }
-
-    const idempotenceKey = crypto.randomUUID();
-    const auth = Buffer.from(`${YOOKASSA_SHOP_ID}:${YOOKASSA_SECRET_KEY}`).toString("base64");
-
-    console.log("📝 Creating payment, sending Telegram draft...");
-    await sendTelegramDraft(body, normalizedItems);
-
-    const response = await fetch("https://api.yookassa.ru/v3/payments", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Basic ${auth}`,
-        "Idempotence-Key": idempotenceKey,
-      },
-      body: JSON.stringify({
-        amount: {
-          value: totalPrice.toFixed(2),
-          currency: "RUB",
-        },
-        capture: true,
-        description: `Заказ с сайта: ${body.fullName} (${body.phone})`,
-        confirmation: {
-          type: "redirect",
-          return_url: PUBLIC_RETURN_URL,
-        },
-        metadata: {
-          fullName: body.fullName,
-          phone: body.phone,
-          deliveryMethod: body.deliveryMethod,
-          address: body.address,
-          items: JSON.stringify(normalizedItems),
-        },
-        receipt: {
-          customer: {
-            phone: body.phone.startsWith("+") ? body.phone : `+${body.phone}`,
-          },
-          items: normalizedItems.map((item) => ({
-            description: `${item.title}${item.material === "glass" ? " (стеклянная)" : item.material === "unbreakable" ? " (небьющаяся)" : ""}`.substring(0, 128),
-            quantity: item.quantity,
-            amount: {
-              value: (item.price).toFixed(2),
-              currency: "RUB",
-            },
-            vat_code: 1,
-          })),
-        },
-      }),
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      console.error("YooKassa error", response.status, data);
-      return res.status(502).json({
-        error: "Failed to create payment in YooKassa",
-        details: data,
-      });
-    }
-
-    return res.json({
-      confirmationUrl: data?.confirmation?.confirmation_url,
-      paymentId: data?.id,
-      status: data?.status,
-    });
-  } catch (error) {
-    console.error("Proxy error", error);
-    return res.status(500).json({
-      error: "Internal proxy error",
-    });
-  }
-});
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, timestamp: new Date().toISOString() });
@@ -609,6 +282,9 @@ app.post("/api/contact", async (req, res) => {
     if (!message || message.length < 5) {
       return res.status(400).json({ error: "Invalid message" });
     }
+    if (req.body?.consent !== true) {
+      return res.status(400).json({ error: "Нужно согласие на обработку персональных данных" });
+    }
 
     const text = [
       "Новое сообщение с формы контактов",
@@ -622,22 +298,22 @@ app.post("/api/contact", async (req, res) => {
       .filter(Boolean)
       .join("\n");
 
-    if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
-      await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text }),
-      });
-    } else if (mailer) {
-      await mailer.sendMail({
-        from: SMTP_FROM,
-        to: SMTP_FROM,
-        replyTo: email,
-        subject: `Контакты: ${name}`,
-        text,
-      });
-    } else {
-      console.warn("Contact form: no Telegram or SMTP configured");
+    const shopEmail = ORDER_NOTIFY_EMAIL || MAIL_FROM;
+    const results = await Promise.allSettled([
+      TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID
+        ? fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: `${text}\n\nСогласие на обработку ПДн: да` }),
+          }).then((r) => r.ok)
+        : Promise.resolve(false),
+      shopEmail
+        ? sendEmail({ to: shopEmail, replyTo: email, subject: `Сообщение с сайта: ${name}`, text })
+        : Promise.resolve(false),
+    ]);
+    const delivered = results.some((r) => r.status === "fulfilled" && r.value === true);
+    if (!delivered) {
+      console.warn("Contact form: message was not delivered (no Telegram/e-mail configured?)");
       return res.status(503).json({ error: "Contact delivery is not configured" });
     }
 
@@ -722,7 +398,7 @@ app.get("/api/product-watch/list", requireAdmin, async (_req, res) => {
   }
 });
 
-app.post("/api/product-watch/subscribe", async (req, res) => {
+app.post("/api/product-watch/subscribe", withSchema, async (req, res) => {
   if (!sql) {
     return res.status(503).json({ error: "Database not configured (DATABASE_URL)" });
   }
@@ -744,6 +420,9 @@ app.post("/api/product-watch/subscribe", async (req, res) => {
     if (!email || !isValidEmail(email)) {
       return res.status(400).json({ error: "Invalid email" });
     }
+    if (req.body?.consent !== true) {
+      return res.status(400).json({ error: "Нужно согласие на обработку персональных данных" });
+    }
 
     const [product] = await sql`
       SELECT id, title
@@ -756,12 +435,13 @@ app.post("/api/product-watch/subscribe", async (req, res) => {
 
     const token = crypto.randomUUID();
     const [subscription] = await sql`
-      INSERT INTO product_watch_subscriptions (product_id, email, telegram, unsub_token, active, notified_at)
-      VALUES (${productId}, ${email}, ${telegram}, ${token}, true, NULL)
+      INSERT INTO product_watch_subscriptions (product_id, email, telegram, unsub_token, active, notified_at, pd_consent_at)
+      VALUES (${productId}, ${email}, ${telegram}, ${token}, true, NULL, now())
       ON CONFLICT (product_id, email)
       DO UPDATE SET
         active = true,
         notified_at = NULL,
+        pd_consent_at = now(),
         telegram = COALESCE(EXCLUDED.telegram, product_watch_subscriptions.telegram)
       RETURNING id, product_id, email, telegram, telegram_chat_id, active, created_at, notified_at
     `;
@@ -929,7 +609,7 @@ app.get("/api/products", async (_req, res) => {
     const rows = await sql`
       SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, created_at, updated_at
       FROM products
-      ORDER BY created_at DESC NULLS LAST
+      ORDER BY in_stock DESC, created_at DESC NULLS LAST
     `;
     const products = rows.map(rowToProduct);
     return res.json(products);
@@ -1049,27 +729,6 @@ app.delete("/api/products/:id", requireAdmin, async (req, res) => {
     console.error("Product DELETE error:", err);
     return res.status(500).json({ error: err.message || "Internal error" });
   }
-});
-
-app.post("/yookassa-webhook", async (req, res) => {
-  if (!YOOKASSA_SHOP_ID || !YOOKASSA_SECRET_KEY) {
-    return res.status(500).json({ error: "Server is not configured for YooKassa" });
-  }
-
-  const authHeader = req.headers["authorization"];
-  if (authHeader !== expectedWebhookAuth) {
-    console.warn("Invalid webhook auth header");
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  const event = req.body?.event;
-  const payment = req.body?.object;
-
-  if (event === "payment.succeeded" && payment) {
-    await sendTelegramNotification(payment);
-  }
-
-  res.json({ ok: true });
 });
 
 app.use((err, req, res, next) => {
