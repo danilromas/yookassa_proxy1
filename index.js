@@ -11,6 +11,7 @@ import { mailer, MAIL_FROM, sendEmail } from "./lib/mailer.js";
 import { registerOrderRoutes } from "./lib/orders.js";
 import { registerAccountRoutes } from "./lib/accounts.js";
 import { registerCategoryRoutes } from "./lib/categories.js";
+import { registerCdekRoutes } from "./lib/cdek.js";
 
 const app = express();
 const PORT = process.env.PORT || 8787;
@@ -112,6 +113,7 @@ app.use(express.json({ limit: "10mb" }));
 registerAccountRoutes(app);
 registerOrderRoutes(app);
 registerCategoryRoutes(app);
+registerCdekRoutes(app);
 
 function normalizeEmail(value) {
   return String(value ?? "").trim().toLowerCase();
@@ -517,7 +519,7 @@ app.post("/api/product-watch/notify-telegram", requireAdmin, async (req, res) =>
       return res.status(200).json({ ok: true, sent: 0 });
     }
 
-    const defaultText = `Здравствуйте! Это магазин «Antik Childhood Magic».\nТовар «${product.title}», на который вы подписывались, снова в наличии.\n\nЕсли он актуален, напишите нам в ответ или оформите заказ на сайте.`;
+    const defaultText = `Здравствуйте! Это магазин «АNТИК.Детство».\nТовар «${product.title}», на который вы подписывались, снова в наличии.\n\nЕсли он актуален, напишите нам в ответ или оформите заказ на сайте.`;
     const text = customText && customText.trim().length > 0 ? customText : defaultText;
 
     let sent = 0;
