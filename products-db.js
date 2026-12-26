@@ -19,6 +19,7 @@ function rowToProduct(row) {
     category: row.category ?? undefined,
     isGlass: row.is_glass ?? false,
     isUnbreakable: row.is_unbreakable ?? false,
+    isGiftSet: row.is_gift_set ?? false,
   };
 }
 
@@ -36,6 +37,7 @@ export function bodyToRow(body) {
         : null,
     is_glass: body?.isGlass != null ? Boolean(body.isGlass) : null,
     is_unbreakable: body?.isUnbreakable != null ? Boolean(body.isUnbreakable) : null,
+    is_gift_set: Boolean(body?.isGiftSet),
   };
 }
 

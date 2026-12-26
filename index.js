@@ -603,13 +603,13 @@ app.post("/api/upload", requireAdmin, imageUpload.single("file"), async (req, re
   }
 });
 
-app.get("/api/products", async (_req, res) => {
+app.get("/api/products", withSchema, async (_req, res) => {
   if (!sql) {
     return res.status(503).json({ error: "Database not configured (DATABASE_URL)" });
   }
   try {
     const rows = await sql`
-      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, created_at, updated_at
+      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, is_gift_set, created_at, updated_at
       FROM products
       ORDER BY in_stock DESC, created_at DESC NULLS LAST
     `;
@@ -621,7 +621,7 @@ app.get("/api/products", async (_req, res) => {
   }
 });
 
-app.post("/api/products", requireAdmin, async (req, res) => {
+app.post("/api/products", withSchema, requireAdmin, async (req, res) => {
   if (!sql) {
     return res.status(503).json({ error: "Database not configured (DATABASE_URL)" });
   }
@@ -629,11 +629,11 @@ app.post("/api/products", requireAdmin, async (req, res) => {
     const row = bodyToRow(req.body || {});
     const id = crypto.randomUUID();
     await sql`
-      INSERT INTO products (id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, updated_at)
-      VALUES (${id}, ${row.title}, ${row.price}, ${row.description}, ${row.image}, ${row.full_description}, ${row.in_stock}, ${row.category}, ${row.is_glass}, ${row.is_unbreakable}, now())
+      INSERT INTO products (id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, is_gift_set, updated_at)
+      VALUES (${id}, ${row.title}, ${row.price}, ${row.description}, ${row.image}, ${row.full_description}, ${row.in_stock}, ${row.category}, ${row.is_glass}, ${row.is_unbreakable}, ${row.is_gift_set}, now())
     `;
     const [inserted] = await sql`
-      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, created_at, updated_at
+      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, is_gift_set, created_at, updated_at
       FROM products WHERE id = ${id}
     `;
     return res.status(201).json(rowToProduct(inserted));
@@ -643,14 +643,14 @@ app.post("/api/products", requireAdmin, async (req, res) => {
   }
 });
 
-app.get("/api/products/:id", async (req, res) => {
+app.get("/api/products/:id", withSchema, async (req, res) => {
   if (!sql) {
     return res.status(503).json({ error: "Database not configured (DATABASE_URL)" });
   }
   try {
     const { id } = req.params;
     const rows = await sql`
-      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, created_at, updated_at
+      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, is_gift_set, created_at, updated_at
       FROM products WHERE id = ${id}
     `;
     const row = rows[0];
@@ -662,14 +662,14 @@ app.get("/api/products/:id", async (req, res) => {
   }
 });
 
-app.patch("/api/products/:id", requireAdmin, async (req, res) => {
+app.patch("/api/products/:id", withSchema, requireAdmin, async (req, res) => {
   if (!sql) {
     return res.status(503).json({ error: "Database not configured (DATABASE_URL)" });
   }
   try {
     const { id } = req.params;
     const [existing] = await sql`
-      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, created_at, updated_at
+      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, is_gift_set, created_at, updated_at
       FROM products WHERE id = ${id}
     `;
     if (!existing) return res.status(404).json({ error: "Product not found" });
@@ -683,6 +683,7 @@ app.patch("/api/products/:id", requireAdmin, async (req, res) => {
       category: existing.category ?? "",
       isGlass: existing.is_glass ?? false,
       isUnbreakable: existing.is_unbreakable ?? false,
+      isGiftSet: existing.is_gift_set ?? false,
     };
     const row = bodyToRow({ ...currentBody, ...(req.body || {}) });
     await sql`
@@ -696,11 +697,12 @@ app.patch("/api/products/:id", requireAdmin, async (req, res) => {
         category = ${row.category},
         is_glass = ${row.is_glass},
         is_unbreakable = ${row.is_unbreakable},
+        is_gift_set = ${row.is_gift_set},
         updated_at = now()
       WHERE id = ${id}
     `;
     const [updated] = await sql`
-      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, created_at, updated_at
+      SELECT id, title, price, description, image, full_description, in_stock, category, is_glass, is_unbreakable, is_gift_set, created_at, updated_at
       FROM products WHERE id = ${id}
     `;
 
